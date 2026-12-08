@@ -17,7 +17,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.util.HashMap;
 import java.util.Map;
+import java.util.NavigableMap;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CountDownLatch;
@@ -66,7 +69,6 @@ public class AvatarAgent {
     private final AtomicReference<State> state = new AtomicReference<>(State.STOPPED);
     private final ConcurrentMap<String, ResponseStream> activeResponses = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, ResponseLifecycle> pendingResponses = new ConcurrentHashMap<>();
-    private final Map<String, Long> latestLifecycleSeq = new java.util.HashMap<>();
     private final Object lifecycleLock = new Object();
     private final AtomicLong responseSequence = new AtomicLong();
     private final AtomicLong externalAudioSequence = new AtomicLong();
@@ -118,30 +120,46 @@ public class AvatarAgent {
 
         // 2. Wrap listener to intercept onSessionInit for the start() latch
         CountDownLatch readyLatch = new CountDownLatch(1);
-        AgentListener latched = new LatchedListener(this, listener, readyLatch);
+        SequenceHistory sequenceHistory = new SequenceHistory();
+        AgentListener latched = new LatchedListener(this, listener, readyLatch, sequenceHistory);
 
         // 3. Connect WebSocket
-        AvatarWebSocketClient client = new AvatarWebSocketClient(info.getAgentWsUrl(), latched, httpClient);
+        AvatarWebSocketClient client = new AvatarWebSocketClient(info.getAgentWsUrl(), latched, httpClient,
+                () -> {
+                    clearSequenceHistory(sequenceHistory);
+                    readyLatch.countDown();
+                });
         if (config.isReconnectEnabled()) client.enableAutoReconnect();
         client.connect();
 
         // 4. Wait for session.init → session.ready handshake
         try {
             if (!readyLatch.await(START_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                clearSequenceHistory(sequenceHistory);
                 client.disableAutoReconnect(); client.disconnect();
                 throw new AvatarChannelException("Timed out waiting for session.init after " + START_TIMEOUT_SECONDS + "s");
             }
         } catch (InterruptedException e) {
+            clearSequenceHistory(sequenceHistory);
             client.disableAutoReconnect(); client.disconnect();
             Thread.currentThread().interrupt();
             throw new AvatarChannelException("Interrupted waiting for session.init", e);
         }
 
-        if (!state.compareAndSet(State.STOPPED, new State(info, client))) {
-            client.disableAutoReconnect(); client.disconnect();
-            throw new IllegalStateException("Already started");
+        try {
+            if (client.publishSession(() -> state.compareAndSet(State.STOPPED, new State(info, client, sequenceHistory)))) {
+                return info;
+            }
+        } catch (ConnectionException closed) {
+            clearSequenceHistory(sequenceHistory);
+            client.disableAutoReconnect();
+            client.disconnect();
+            throw closed;
         }
-        return info;
+        clearSequenceHistory(sequenceHistory);
+        client.disableAutoReconnect();
+        client.disconnect();
+        throw new IllegalStateException("Already started");
     }
 
     public void stop() {
@@ -152,6 +170,7 @@ public class AvatarAgent {
         } catch (Exception e) {
             logger.debug("Failed to send session.close during stop (connection already gone): {}", e.toString());
         }
+        clearSequenceHistory(s.sequenceHistory);
         s.wsClient.disableAutoReconnect();
         s.wsClient.disconnect();
         clearLifecycleTracking();
@@ -394,19 +413,19 @@ public class AvatarAgent {
     }
 
     void handleResponseState(ResponseStateEvent event) {
-        if (event.getSessionId() == null || event.getRequestId() == null
-                || event.getResponseId() == null) {
-            listener.onResponseState(event);
-            return;
-        }
+        handleResponseState(event, state.get().sequenceHistory);
+    }
+
+    private void handleResponseState(ResponseStateEvent event, SequenceHistory history) {
         ResponseLifecycle lifecycle = null;
         boolean completeTerminal = false;
         boolean deliver;
         synchronized (lifecycleLock) {
-            Long previous = latestLifecycleSeq.get(event.getSessionId());
-            deliver = previous == null || event.getSeq() > previous;
-            if (deliver) {
-                latestLifecycleSeq.put(event.getSessionId(), event.getSeq());
+            if (history.closed) return;
+            deliver = event.getSessionId() == null || recordSequence(history.ranges.computeIfAbsent(
+                    event.getSessionId(), key -> new TreeMap<>()), event.getSeq());
+            if (deliver && event.getSessionId() != null
+                    && event.getRequestId() != null && event.getResponseId() != null) {
                 lifecycle = pendingResponses.get(
                         lifecycleKey(event.getSessionId(), event.getResponseId()));
                 if (lifecycle != null && lifecycle.getRequestId().equals(event.getRequestId())) {
@@ -425,12 +444,38 @@ public class AvatarAgent {
         return sessionId + '\u0000' + responseId;
     }
 
+    /** Records a sequence and merges adjacent inclusive ranges. Called under lifecycleLock. */
+    static boolean recordSequence(NavigableMap<Long, Long> ranges, long seq) {
+        Map.Entry<Long, Long> left = ranges.floorEntry(seq);
+        if (left != null && left.getValue() >= seq) {
+            return false;
+        }
+        Map.Entry<Long, Long> right = ranges.higherEntry(seq);
+        long start = seq;
+        long end = seq;
+        if (left != null && left.getValue() == seq - 1) {
+            start = left.getKey();
+        }
+        if (right != null && right.getKey() == seq + 1) {
+            end = right.getValue();
+            ranges.remove(right.getKey());
+        }
+        ranges.put(start, end);
+        return true;
+    }
+
+    private void clearSequenceHistory(SequenceHistory history) {
+        synchronized (lifecycleLock) {
+            history.closed = true;
+            history.ranges.clear();
+        }
+    }
+
     private void clearLifecycleTracking() {
         java.util.List<ResponseLifecycle> lifecycles;
         synchronized (lifecycleLock) {
             lifecycles = new java.util.ArrayList<>(pendingResponses.values());
             pendingResponses.clear();
-            latestLifecycleSeq.clear();
         }
         activeResponses.clear();
         IllegalStateException stopped = new IllegalStateException("Avatar agent stopped");
@@ -534,17 +579,28 @@ public class AvatarAgent {
 
     // ── Immutable state ──────────────────────────────────────────────────────
 
+    private static final class SequenceHistory {
+        final Map<String, NavigableMap<Long, Long>> ranges = new HashMap<>();
+        boolean closed;
+    }
+
     private static class State {
         static final State STOPPED = new State(null, null);
 
         final boolean started;
         final SessionInfo sessionInfo;
         final AvatarWebSocketClient wsClient;
+        final SequenceHistory sequenceHistory;
 
         State(SessionInfo sessionInfo, AvatarWebSocketClient wsClient) {
+            this(sessionInfo, wsClient, new SequenceHistory());
+        }
+
+        State(SessionInfo sessionInfo, AvatarWebSocketClient wsClient, SequenceHistory sequenceHistory) {
             this.started = wsClient != null;
             this.sessionInfo = sessionInfo;
             this.wsClient = wsClient;
+            this.sequenceHistory = sequenceHistory;
         }
     }
 
@@ -554,9 +610,12 @@ public class AvatarAgent {
         private final AvatarAgent owner;
         private final AgentListener delegate;
         private final CountDownLatch latch;
+        private final SequenceHistory sequenceHistory;
 
-        LatchedListener(AvatarAgent owner, AgentListener delegate, CountDownLatch latch) {
+        LatchedListener(AvatarAgent owner, AgentListener delegate, CountDownLatch latch,
+                        SequenceHistory sequenceHistory) {
             this.owner = owner; this.delegate = delegate; this.latch = latch;
+            this.sequenceHistory = sequenceHistory;
         }
 
         @Override public void onTextInput(String text, String requestId) { delegate.onTextInput(text, requestId); }
@@ -564,7 +623,7 @@ public class AvatarAgent {
         @Override public void onSessionInit() { latch.countDown(); delegate.onSessionInit(); }
         @Override public void onSceneReady() { delegate.onSceneReady(); }
         @Override public void onSessionState(SessionState state) { delegate.onSessionState(state); }
-        @Override public void onResponseState(ResponseStateEvent event) { owner.handleResponseState(event); }
+        @Override public void onResponseState(ResponseStateEvent event) { owner.handleResponseState(event, sequenceHistory); }
         @Override public void onResourceTransition(ResourceTransitionData data) { delegate.onResourceTransition(data); }
         @Override public void onIdleTrigger(String reason, long idleMs) { delegate.onIdleTrigger(reason, idleMs); }
         @Override public void onError(String message) { delegate.onError(message); }

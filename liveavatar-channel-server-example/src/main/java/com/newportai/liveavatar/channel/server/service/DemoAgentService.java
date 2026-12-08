@@ -234,6 +234,9 @@ public class DemoAgentService implements AgentListener {
      *
      * agent.stop();
      *
+     * onResponseState receives each session sequence once, including unseen lower sequences.
+     * Correlate request and response IDs before acting on the terminal result.
+     *
      * Listener methods you can override: onTextInput, onAudioFrame, onSessionInit,
      * onSceneReady, onSessionState, onResponseState, onResourceTransition,
      * onIdleTrigger, onSessionClosing, onError, onClosed.

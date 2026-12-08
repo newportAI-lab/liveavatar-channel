@@ -17,7 +17,9 @@ import org.slf4j.LoggerFactory;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Objects;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -42,8 +44,9 @@ public class AvatarWebSocketClient {
 
     private final String url;
     private final AgentListener listener;
+    private final Runnable onDefinitiveClose;
     private final OkHttpClient httpClient;
-    private WebSocket webSocket;
+    private volatile WebSocket webSocket;
     private volatile boolean connected = false;
 
     // Auto-reconnect support
@@ -52,11 +55,24 @@ public class AvatarWebSocketClient {
     private ReconnectStrategy reconnectStrategy;
     private final AtomicInteger reconnectAttempts = new AtomicInteger(0);
     private ScheduledExecutorService reconnectScheduler;
+    private final Object reconnectLock = new Object();
+    private Object pendingRetry;
+    private Object socketGeneration;
+    private Object manuallyClosedGeneration;
+    private boolean definitivelyClosed;
+    private boolean peerClosing;
+    private long reconnectPolicyRevision;
 
     public AvatarWebSocketClient(String url, AgentListener listener, OkHttpClient httpClient) {
+        this(url, listener, httpClient, () -> {});
+    }
+
+    public AvatarWebSocketClient(String url, AgentListener listener, OkHttpClient httpClient,
+                                 Runnable onDefinitiveClose) {
         this.url = url;
         this.listener = listener;
         this.httpClient = httpClient;
+        this.onDefinitiveClose = onDefinitiveClose;
     }
 
     public AvatarWebSocketClient(String url, AgentListener listener) {
@@ -69,35 +85,52 @@ public class AvatarWebSocketClient {
     }
 
     public void connect() {
-        connect(false);
+        openSocket(null);
     }
 
-    private void reconnect() {
-        connect(true);
-    }
-
-    private void connect(boolean reconnecting) {
-        if (connected) {
-            logger.warn("Already connected");
-            return;
+    private void openSocket(Object retry) {
+        Object generation = retry == null ? new Object() : retry;
+        // Guarded by reconnectLock. onOpen hands the socket to normal teardown.
+        java.util.concurrent.atomic.AtomicBoolean socketPublished = new java.util.concurrent.atomic.AtomicBoolean();
+        synchronized (reconnectLock) {
+            if (socketGeneration != null || (retry == null && pendingRetry != null && autoReconnectEnabled)) {
+                logger.debug("WebSocket connection is open or in progress");
+                return;
+            }
+            if (retry == null) {
+                manualDisconnect = false;
+                definitivelyClosed = false;
+                pendingRetry = null;
+                manuallyClosedGeneration = null;
+            } else if (pendingRetry != retry || manualDisconnect || !autoReconnectEnabled) {
+                return;
+            }
+            socketGeneration = generation;
+            webSocket = null;
+            peerClosing = false;
         }
-        if (!reconnecting) {
-            manualDisconnect = false;
-        }
 
-        Request request = new Request.Builder().url(url).build();
-
-        webSocket = httpClient.newWebSocket(request, new WebSocketListener() {
+        WebSocket replacement;
+        try {
+            Request request = new Request.Builder().url(url).build();
+            replacement = httpClient.newWebSocket(request, new WebSocketListener() {
             @Override
             public void onOpen(@NotNull WebSocket webSocket, @NotNull Response response) {
+                synchronized (reconnectLock) {
+                    if (socketGeneration != generation) return;
+                    AvatarWebSocketClient.this.webSocket = webSocket;
+                    socketPublished.set(true);
+                    connected = true;
+                    if (pendingRetry == generation) pendingRetry = null;
+                }
                 logger.info("WebSocket connection opened");
-                connected = true;
             }
 
             @Override
             public void onMessage(@NotNull WebSocket webSocket, @NotNull String text) {
+                if (!isCurrentSocket(generation)) return;
                 try {
-                    handleMessage(JsonUtil.fromJson(text));
+                    handleMessage(JsonUtil.fromJson(text), webSocket, generation);
                 } catch (MessageSerializationException e) {
                     logger.error("Failed to parse message: {}", text, e);
                     listener.onError(e.getMessage());
@@ -106,6 +139,7 @@ public class AvatarWebSocketClient {
 
             @Override
             public void onMessage(@NotNull WebSocket webSocket, @NotNull ByteString bytes) {
+                if (!isCurrentSocket(generation)) return;
                 try {
                     AudioFrame frame = AudioFrame.parse(bytes.toByteArray());
                     logger.debug("Received audio frame: {}", frame);
@@ -118,6 +152,12 @@ public class AvatarWebSocketClient {
 
             @Override
             public void onClosing(@NotNull WebSocket webSocket, int code, @NotNull String reason) {
+                synchronized (reconnectLock) {
+                    if (socketGeneration == generation) {
+                        peerClosing = true;
+                        if (NON_RECONNECTABLE_CLOSE_CODES.contains(code)) definitivelyClosed = true;
+                    }
+                }
                 logger.info("WebSocket closing: {} - {}", code, reason);
                 webSocket.close(1000, null);
             }
@@ -125,62 +165,104 @@ public class AvatarWebSocketClient {
             @Override
             public void onClosed(@NotNull WebSocket webSocket, int code, @NotNull String reason) {
                 logger.info("WebSocket closed: {} - {}", code, reason);
-                connected = false;
-                listener.onClosed(code, reason);
-                if (shouldReconnectAfterClose(code)) {
-                    scheduleReconnect();
-                }
+                handleDisconnect(generation, !NON_RECONNECTABLE_CLOSE_CODES.contains(code),
+                        () -> listener.onClosed(code, reason));
             }
 
             @Override
             public void onFailure(@NotNull WebSocket webSocket, @NotNull Throwable t, Response response) {
                 logger.error("WebSocket connection failed", t);
-                connected = false;
-                listener.onError(t.getMessage());
-                if (autoReconnectEnabled && !manualDisconnect) {
-                    scheduleReconnect();
-                }
+                handleDisconnect(generation, true, () -> listener.onError(t.getMessage()));
             }
-        });
+            });
+        } catch (RuntimeException error) {
+            handleDisconnect(generation, false, () -> listener.onError(error.getMessage()));
+            throw error;
+        }
+        synchronized (reconnectLock) {
+            if (socketGeneration == generation) {
+                webSocket = replacement;
+                return;
+            }
+            if (socketPublished.get()) return;
+        }
+        replacement.cancel();
+    }
+
+    private boolean isCurrentSocket(Object generation) {
+        synchronized (reconnectLock) {
+            return socketGeneration == generation;
+        }
     }
 
     public void disconnect() {
-        manualDisconnect = true;
-        if (webSocket != null) {
-            webSocket.close(1000, "Client disconnect");
+        boolean finalizeRetry;
+        boolean cancelUpgrade;
+        WebSocket socket;
+        synchronized (reconnectLock) {
+            manualDisconnect = true;
+            definitivelyClosed = true;
+            finalizeRetry = pendingRetry != null;
+            cancelUpgrade = socketGeneration != null && !connected;
+            pendingRetry = null;
+            if (socketGeneration != null && !finalizeRetry) {
+                manuallyClosedGeneration = socketGeneration;
+            }
+            socketGeneration = null;
+            socket = webSocket;
             webSocket = null;
             connected = false;
+        }
+        if (socket != null) {
+            if (cancelUpgrade) socket.cancel();
+            else socket.close(1000, "Client disconnect");
+        }
+        if (finalizeRetry) onDefinitiveClose.run();
+    }
+
+    /** Atomically publishes the agent state while the startup transport has not closed. */
+    public boolean publishSession(BooleanSupplier publication) throws ConnectionException {
+        synchronized (reconnectLock) {
+            if (definitivelyClosed || (!autoReconnectEnabled && (peerClosing || pendingRetry != null))) {
+                throw new ConnectionException("WebSocket closed before session startup completed");
+            }
+            return publication.getAsBoolean();
+        }
+    }
+
+    private WebSocket connectedSocket() throws ConnectionException {
+        synchronized (reconnectLock) {
+            if (!connected || webSocket == null || definitivelyClosed) throw new ConnectionException("Not connected");
+            return webSocket;
         }
     }
 
     public void sendMessage(Message message) throws MessageSerializationException, ConnectionException {
-        if (!connected || webSocket == null) {
-            throw new ConnectionException("Not connected");
-        }
+        WebSocket socket = connectedSocket();
         String json = JsonUtil.toJson(message);
-        if (!webSocket.send(json)) {
+        if (!socket.send(json)) {
             throw new ConnectionException("Failed to send message");
         }
         logger.debug("Sent: {}", json);
     }
 
     public void sendBinary(byte[] bytes) throws ConnectionException {
-        if (!connected || webSocket == null) throw new ConnectionException("Not connected");
+        WebSocket socket = connectedSocket();
         if (bytes == null || bytes.length == 0) throw new IllegalArgumentException("bytes required");
-        if (!webSocket.send(ByteString.of(bytes))) throw new ConnectionException("Failed to send binary frame");
+        if (!socket.send(ByteString.of(bytes))) throw new ConnectionException("Failed to send binary frame");
     }
 
     public void sendAudioFrame(AudioFrame frame) throws ConnectionException {
-        if (!connected || webSocket == null) throw new ConnectionException("Not connected");
+        WebSocket socket = connectedSocket();
         byte[] bytes = frame.encode();
-        if (!webSocket.send(ByteString.of(bytes))) throw new ConnectionException("Failed to send audio frame");
+        if (!socket.send(ByteString.of(bytes))) throw new ConnectionException("Failed to send audio frame");
         logger.debug("Sent audio frame: {} bytes", bytes.length);
     }
 
     public void sendImageFrame(ImageFrame frame) throws ConnectionException {
-        if (!connected || webSocket == null) throw new ConnectionException("Not connected");
+        WebSocket socket = connectedSocket();
         byte[] bytes = frame.encode();
-        if (!webSocket.send(ByteString.of(bytes))) throw new ConnectionException("Failed to send image frame");
+        if (!socket.send(ByteString.of(bytes))) throw new ConnectionException("Failed to send image frame");
         logger.debug("Sent image frame: {} bytes", bytes.length);
     }
 
@@ -189,20 +271,41 @@ public class AvatarWebSocketClient {
     public void enableAutoReconnect() { enableAutoReconnect(new ExponentialBackoffStrategy()); }
 
     public void enableAutoReconnect(ReconnectStrategy strategy) {
-        this.autoReconnectEnabled = true;
-        this.reconnectStrategy = strategy;
-        if (this.reconnectScheduler == null) {
-            this.reconnectScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = new Thread(r, "websocket-reconnect");
-                t.setDaemon(true);
-                return t;
-            });
+        synchronized (reconnectLock) {
+            this.reconnectStrategy = Objects.requireNonNull(strategy, "reconnect strategy");
+            reconnectPolicyRevision++;
+            if (this.reconnectScheduler == null) {
+                this.reconnectScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread t = new Thread(r, "websocket-reconnect");
+                    t.setDaemon(true);
+                    return t;
+                });
+            }
+            this.autoReconnectEnabled = true;
         }
     }
 
     public void disableAutoReconnect() {
-        this.autoReconnectEnabled = false;
-        if (this.reconnectScheduler != null) { this.reconnectScheduler.shutdownNow(); this.reconnectScheduler = null; }
+        boolean finalizeRetry;
+        WebSocket cancelledSocket = null;
+        synchronized (reconnectLock) {
+            autoReconnectEnabled = false;
+            finalizeRetry = pendingRetry != null;
+            if (finalizeRetry) definitivelyClosed = true;
+            if (finalizeRetry && socketGeneration == pendingRetry) {
+                socketGeneration = null;
+                connected = false;
+                cancelledSocket = webSocket;
+                webSocket = null;
+            }
+            pendingRetry = null;
+            if (reconnectScheduler != null) {
+                reconnectScheduler.shutdownNow();
+                reconnectScheduler = null;
+            }
+        }
+        if (cancelledSocket != null) cancelledSocket.cancel();
+        if (finalizeRetry) onDefinitiveClose.run();
     }
 
     public boolean isAutoReconnectEnabled() { return autoReconnectEnabled; }
@@ -210,7 +313,8 @@ public class AvatarWebSocketClient {
 
     // ── Event dispatch ──────────────────────────────────────────────────────
 
-    private void handleMessage(Message message) {
+    private void handleMessage(Message message, WebSocket source, Object generation) {
+        if (!isCurrentSocket(generation)) return;
         String event = message.getEvent();
         logger.debug("Received: event={}", event);
         if (event == null) { logger.debug("Null event type"); return; }
@@ -218,14 +322,21 @@ public class AvatarWebSocketClient {
         switch (event) {
             case EventType.SESSION_INIT:
                 // Auto-handshake: platform sends session.init → reply session.ready
-                reconnectAttempts.set(0);
+                synchronized (reconnectLock) {
+                    if (socketGeneration != generation) return;
+                    reconnectAttempts.set(0);
+                }
                 try {
-                    sendMessage(MessageBuilder.sessionReady());
+                    if (!source.send(JsonUtil.toJson(MessageBuilder.sessionReady()))) {
+                        throw new ConnectionException("Failed to send session.ready");
+                    }
                     logger.debug("Auto-replied session.ready");
                 } catch (Exception e) {
                     logger.error("Failed to send session.ready", e);
+                    if (isCurrentSocket(generation)) listener.onError(e.getMessage());
+                    break;
                 }
-                listener.onSessionInit();
+                if (isCurrentSocket(generation)) listener.onSessionInit();
                 break;
 
             case EventType.SESSION_STATE: {
@@ -293,22 +404,107 @@ public class AvatarWebSocketClient {
 
     // ── Reconnect ───────────────────────────────────────────────────────────
 
-    private boolean shouldReconnectAfterClose(int code) {
-        return autoReconnectEnabled
-                && !manualDisconnect
-                && !NON_RECONNECTABLE_CLOSE_CODES.contains(code);
+    private void handleDisconnect(Object generation, boolean canReconnect, Runnable notifyListener) {
+        Object retry = new Object();
+        boolean retryableLoss = false;
+        boolean definitive = false;
+        synchronized (reconnectLock) {
+            if (manuallyClosedGeneration == generation) {
+                manuallyClosedGeneration = null;
+            } else if (socketGeneration == generation) {
+                socketGeneration = null;
+                webSocket = null;
+                connected = false;
+                if (pendingRetry == generation) pendingRetry = null;
+                if (canReconnect && !definitivelyClosed) {
+                    pendingRetry = retry;
+                    retryableLoss = true;
+                } else {
+                    definitivelyClosed = true;
+                    definitive = true;
+                }
+            } else {
+                return;
+            }
+        }
+        if (definitive) onDefinitiveClose.run();
+        boolean notified = false;
+        try {
+            notifyListener.run();
+            notified = true;
+        } finally {
+            if (retryableLoss) {
+                if (notified) finishRetryDecision(retry);
+                else abandonRetry(retry);
+            }
+        }
     }
 
-    private void scheduleReconnect() {
-        if (!autoReconnectEnabled || reconnectScheduler == null) return;
-        int attempt = reconnectAttempts.incrementAndGet();
-        if (!reconnectStrategy.shouldContinue(attempt)) { disableAutoReconnect(); return; }
-        long delay = reconnectStrategy.getDelayMillis(attempt);
-        logger.info("Reconnect #{} in {}ms", attempt, delay);
-        reconnectScheduler.schedule(() -> {
-            if (!connected && !manualDisconnect && autoReconnectEnabled) {
-                reconnect();
+    private void finishRetryDecision(Object retry) {
+        int attempt;
+        synchronized (reconnectLock) {
+            if (pendingRetry != retry) return;
+            if (!autoReconnectEnabled) {
+                pendingRetry = null;
+                definitivelyClosed = true;
+                attempt = 0;
+            } else {
+                attempt = reconnectAttempts.incrementAndGet();
             }
-        }, delay, TimeUnit.MILLISECONDS);
+        }
+        if (attempt == 0) onDefinitiveClose.run();
+        else scheduleRetry(retry, attempt);
+    }
+
+    private void scheduleRetry(Object retry, int attempt) {
+        while (true) {
+            ReconnectStrategy strategy;
+            long policyRevision;
+            synchronized (reconnectLock) {
+                if (pendingRetry != retry) return;
+                strategy = reconnectStrategy;
+                policyRevision = reconnectPolicyRevision;
+            }
+            long delay = 0;
+            boolean eligible = false;
+            try {
+                if (strategy.shouldContinue(attempt)) {
+                    synchronized (reconnectLock) {
+                        if (pendingRetry != retry) return;
+                        if (reconnectPolicyRevision != policyRevision) continue;
+                    }
+                    delay = strategy.getDelayMillis(attempt);
+                    eligible = true;
+                }
+            } catch (RuntimeException error) {
+                logger.warn("Reconnect strategy failed", error);
+            }
+            synchronized (reconnectLock) {
+                if (pendingRetry != retry) return;
+                if (reconnectPolicyRevision != policyRevision) continue;
+                if (eligible) {
+                    reconnectScheduler.schedule(() -> runReconnect(retry), delay, TimeUnit.MILLISECONDS);
+                    return;
+                }
+                pendingRetry = null;
+                definitivelyClosed = true;
+                disableAutoReconnect();
+            }
+            onDefinitiveClose.run();
+            return;
+        }
+    }
+
+    private void abandonRetry(Object retry) {
+        synchronized (reconnectLock) {
+            if (pendingRetry != retry) return;
+            pendingRetry = null;
+            definitivelyClosed = true;
+        }
+        onDefinitiveClose.run();
+    }
+
+    private void runReconnect(Object retry) {
+        openSocket(retry);
     }
 }

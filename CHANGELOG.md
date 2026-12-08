@@ -4,6 +4,13 @@
 
 Notable changes to this SDK are documented here. The date is the release day.
 
+## [1.3.7] - 2026-12-08
+
+### Fixed
+
+- Deliver previously unseen `response.state` events even when they arrive out of sequence. Suppress duplicates by session ID and sequence number.
+- If the connection closes definitively during startup, `start()` throws `ConnectionException`. You can call `start()` again.
+
 ## [1.3.6] - 2026-11-25
 
 - Add list-returning emotion SSML helpers for avatars configured with HiThink TTS. Each closed fragment defaults to at most 3,000 Unicode code points. Custom limits up to 10,000 are accepted. Prefer 4,000 or fewer for playback.

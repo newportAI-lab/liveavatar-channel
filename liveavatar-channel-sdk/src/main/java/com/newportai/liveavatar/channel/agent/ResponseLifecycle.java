@@ -24,10 +24,13 @@ final class ResponseLifecycle {
 
     synchronized boolean record(ResponseStateEvent event) {
         if (terminal) return false;
-        latestState = event;
         if (event.isTerminal()) {
+            latestState = event;
             terminal = true;
             return true;
+        }
+        if (latestState == null || event.getSeq() > latestState.getSeq()) {
+            latestState = event;
         }
         return false;
     }

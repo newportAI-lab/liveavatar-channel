@@ -9,7 +9,13 @@ import com.newportai.liveavatar.channel.model.Message;
 import com.newportai.liveavatar.channel.model.ResponseStateEvent;
 import com.newportai.liveavatar.channel.model.SessionState;
 import com.newportai.liveavatar.channel.util.JsonUtil;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
 import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
+import okhttp3.WebSocketListener;
 import okhttp3.WebSocket;
 import okio.ByteString;
 import org.junit.Test;
@@ -72,16 +78,16 @@ public class AvatarAgentResponseTest {
         });
         ResponseStream response = fixture.agent.beginResponse("req_1");
 
-        fixture.agent.handleResponseState(event("session", "req_1", response.getResponseId(), 10,
+        fixture.agent.handleResponseState(event("session", "other", "other", 130,
                 "ACCEPTED", null));
-        fixture.agent.handleResponseState(event("session", "req_1", response.getResponseId(), 10,
+        fixture.agent.handleResponseState(event("session", "req_1", response.getResponseId(), 130,
                 "FINISHED", "FAILED"));
-        fixture.agent.handleResponseState(event("session", "req_1", response.getResponseId(), 9,
-                "FINISHED", "FAILED"));
-        fixture.agent.handleResponseState(event("session", "req_1", response.getResponseId(), 15,
+        fixture.agent.handleResponseState(event("session", "req_1", response.getResponseId(), 128,
                 "FINISHED", "COMPLETED"));
+        fixture.agent.handleResponseState(event("session", "req_1", response.getResponseId(), 135,
+                "FINISHED", "FAILED"));
 
-        assertEquals(2, delivered.get());
+        assertEquals(3, delivered.get());
         assertEquals("FINISHED", response.getLatestState().getState());
         assertEquals("COMPLETED", response.getTerminalFuture().get(1, TimeUnit.SECONDS).getReason());
     }
@@ -102,6 +108,149 @@ public class AvatarAgentResponseTest {
 
         assertEquals("USER_COMMAND_INTERRUPT",
                 response.getTerminalFuture().get(1, TimeUnit.SECONDS).getReason());
+    }
+
+    @Test
+    public void lowerNonterminalIsDeliveredWithoutRewindingSnapshot() throws Exception {
+        AtomicInteger delivered = new AtomicInteger();
+        Fixture fixture = new Fixture(new AgentListener() {
+            @Override
+            public void onResponseState(ResponseStateEvent event) {
+                delivered.incrementAndGet();
+            }
+        });
+        ResponseStream response = fixture.agent.beginResponse("req_1");
+        fixture.agent.handleResponseState(event("session", "req_1", response.getResponseId(), 130,
+                "ACCEPTED", null));
+        fixture.agent.handleResponseState(event("session", "req_1", response.getResponseId(), 128,
+                "ACCEPTED", null));
+        assertEquals(2, delivered.get());
+        assertEquals(130L, response.getLatestState().getSeq());
+        fixture.agent.handleResponseState(event("session", "req_1", response.getResponseId(), 129,
+                "FINISHED", "COMPLETED"));
+        assertEquals(129L, response.getTerminalFuture().get(1, TimeUnit.SECONDS).getSeq());
+    }
+
+    @Test
+    public void missingCorrelationIdStillParticipatesInSequenceDeduplication() throws Exception {
+        AtomicInteger delivered = new AtomicInteger();
+        Fixture fixture = new Fixture(new AgentListener() {
+            @Override
+            public void onResponseState(ResponseStateEvent event) {
+                delivered.incrementAndGet();
+            }
+        });
+        ResponseStream response = fixture.agent.beginResponse("req_1");
+        fixture.agent.handleResponseState(event("session", null, response.getResponseId(), 130,
+                "FINISHED", "COMPLETED"));
+        fixture.agent.handleResponseState(event("session", "req_1", response.getResponseId(), 130,
+                "FINISHED", "COMPLETED"));
+        assertEquals(1, delivered.get());
+        assertFalse(response.getTerminalFuture().isDone());
+    }
+
+    @Test
+    public void reconnectPreservesExactSequenceHistoryThroughAgentListener() throws Exception {
+        java.util.concurrent.LinkedBlockingQueue<WebSocketListener> callbacks =
+                new java.util.concurrent.LinkedBlockingQueue<>();
+        List<Long> sequences = new ArrayList<>();
+        RecordingWebSocket first = new RecordingWebSocket();
+        RecordingWebSocket replacement = new RecordingWebSocket();
+        AtomicInteger attempts = new AtomicInteger();
+        OkHttpClient http = new OkHttpClient(new OkHttpClient.Builder().addInterceptor(chain ->
+                new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                        .code(200).message("OK").body(ResponseBody.create(
+                                "{\"data\":{\"sessionId\":\"session\",\"agentWsUrl\":\"ws://localhost\"}}",
+                                MediaType.get("application/json"))).build())) {
+            @Override
+            public WebSocket newWebSocket(Request request, WebSocketListener callback) {
+                WebSocket socket = attempts.incrementAndGet() == 1 ? first : replacement;
+                callback.onOpen(socket, new Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                        .code(101).message("Switching Protocols").build());
+                callback.onMessage(socket, "{\"event\":\"session.init\"}");
+                callbacks.add(callback);
+                return socket;
+            }
+        };
+        AvatarAgent agent = AvatarAgent.builder().httpClient(http)
+                .config(AvatarAgentConfig.builder().apiKey("test").avatarId("test").build())
+                .listener(new AgentListener() {
+                    @Override public void onResponseState(ResponseStateEvent event) {
+                        sequences.add(event.getSeq());
+                    }
+                }).build();
+        String accepted = "{\"event\":\"response.state\",\"sessionId\":\"session\","
+                + "\"requestId\":\"req\",\"responseId\":\"res\",\"seq\":130,"
+                + "\"data\":{\"state\":\"ACCEPTED\"}}";
+        String finished = accepted.replace("130", "128").replace("ACCEPTED", "FINISHED");
+        try {
+            agent.start();
+            WebSocketListener original = callbacks.remove();
+            original.onMessage(first, accepted);
+            original.onClosed(first, 1011, "retry");
+            WebSocketListener reopened = callbacks.poll(5, TimeUnit.SECONDS);
+            org.junit.Assert.assertNotNull(reopened);
+            reopened.onMessage(replacement, accepted);
+            reopened.onMessage(replacement, finished);
+            reopened.onMessage(replacement, finished);
+            assertEquals(java.util.Arrays.asList(130L, 128L), sequences);
+        } finally {
+            agent.stop();
+        }
+    }
+
+    @Test
+    public void definitiveCloseBeforeStartPublicationClearsHistoryAndRejectsLateEvents() throws Exception {
+        AtomicInteger delivered = new AtomicInteger();
+        AtomicInteger attempts = new AtomicInteger();
+        RecordingWebSocket socket = new RecordingWebSocket();
+        String stateEvent = "{\"event\":\"response.state\",\"sessionId\":\"session\","
+                + "\"requestId\":\"req\",\"responseId\":\"res\",\"seq\":130,\"timestamp\":1,"
+                + "\"data\":{\"state\":\"ACCEPTED\"}}";
+        OkHttpClient http = new OkHttpClient(new OkHttpClient.Builder().addInterceptor(chain ->
+                new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                        .code(200).message("OK").body(ResponseBody.create(
+                                "{\"data\":{\"sessionId\":\"session\",\"agentWsUrl\":\"ws://localhost\"}}",
+                                MediaType.get("application/json"))).build())) {
+            @Override
+            public WebSocket newWebSocket(Request request, WebSocketListener callback) {
+                callback.onMessage(socket, "{\"event\":\"session.init\"}");
+                callback.onMessage(socket, stateEvent);
+                if (attempts.incrementAndGet() == 1) {
+                    callback.onClosed(socket, 1000, "closed during start");
+                    callback.onMessage(socket, stateEvent.replace("130", "131"));
+                }
+                return socket;
+            }
+        };
+        AvatarAgent agent = AvatarAgent.builder().httpClient(http)
+                .config(AvatarAgentConfig.builder().apiKey("test").avatarId("test").build())
+                .listener(new AgentListener() {
+                    @Override
+                    public void onResponseState(ResponseStateEvent event) {
+                        delivered.incrementAndGet();
+                    }
+                }).build();
+        try {
+            assertThrows(com.newportai.liveavatar.channel.exception.AvatarChannelException.class, agent::start);
+            assertEquals(1, delivered.get());
+            agent.start();
+            assertEquals(2, delivered.get());
+        } finally {
+            agent.stop();
+        }
+    }
+
+    @Test
+    public void consecutiveSequencesMergeAndLateGapsRemainDeliverable() {
+        java.util.NavigableMap<Long, Long> ranges = new java.util.TreeMap<>();
+        for (long seq = 100; seq < 1100; seq++) {
+            org.junit.Assert.assertTrue(AvatarAgent.recordSequence(ranges, seq));
+        }
+        org.junit.Assert.assertTrue(AvatarAgent.recordSequence(ranges, 98));
+        org.junit.Assert.assertTrue(AvatarAgent.recordSequence(ranges, 99));
+        assertFalse(AvatarAgent.recordSequence(ranges, 100));
+        assertEquals(java.util.Collections.singletonMap(98L, 1099L), ranges);
     }
 
     @Test
