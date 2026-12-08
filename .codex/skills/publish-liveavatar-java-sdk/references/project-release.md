@@ -55,7 +55,7 @@ Before deployment, produce a short evidence table covering every item below. Any
 
 Not every internal implementation change requires README or protocol edits. “No documentation change required” is acceptable only when the evidence table identifies the change as internal and explains why public API, behavior, configuration, examples, and wire protocol are unaffected. Do not silently infer that documentation is current merely because files were modified.
 
-Before requesting deploy confirmation, run the signing check through the helper and confirm signatures exist for the POM and all three JARs:
+Before deploying, run the signing check through the helper and confirm signatures exist for the POM and all three JARs:
 
 ```text
 <python> <skill>/scripts/maven_with_env.py --repo <repository-root> -- mvn -f liveavatar-channel-sdk/pom.xml clean verify -Prelease
