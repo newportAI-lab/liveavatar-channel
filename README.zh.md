@@ -63,7 +63,7 @@ SessionInfo info = agent.start();
 <dependency>
     <groupId>io.github.newportai-lab</groupId>
     <artifactId>liveavatar-channel-sdk</artifactId>
-    <version>1.3.7</version>
+    <version>1.3.8</version>
 </dependency>
 ```
 
@@ -170,6 +170,12 @@ SDK 拒绝其余取值。开播时这个参数以 `externalAudioConfig` 发送�
 
 ### AgentListener
 
+覆盖 `onError(String code, String message, String requestId)` 接收结构化平台反馈。默认只调用一次原 `onError(String message)`，兼容既有监听器；覆盖结构化回调后由该回调处理，不再默认委托。缺失的 `code` 和 `requestId` 保留 null。
+
+`SWITCH_VIDEO_PARTIAL_SUCCESS` 表示部分目标已受理，`SWITCH_VIDEO_RESULT_UNKNOWN` 表示受理结果未知。按 `code` 判断，通过 `requestId` 关联原请求，不解析 message，不自动整单重试。受理不代表已发生播放切换；通过 `onResourceTransition` 观察实际资源切换。
+
+REST 切视频响应的 `code=0` 表示全部受理，`41005` 表示部分受理，其余沿用既有失败码；`41004` 也可能表示结果未知。
+
 | 回调 | 触发时机 |
 |------|---------|
 | `onTextInput(text, requestId)` | 用户输入文本或平台 ASR 结果 |
@@ -181,10 +187,11 @@ SDK 拒绝其余取值。开播时这个参数以 `externalAudioConfig` 发送�
 | `onIdleTrigger(reason, idleMs)` | 用户闲置 — 可选回复 `sendPrompt()` |
 | `onSessionClosing(reason)` | 平台即将关闭会话 |
 | `onAudioFrame(frame)` | 原始音频帧（仅开发者 ASR 模式） |
-| `onError(message)` | 协议或传输错误 |
+| `onError(code, message, requestId)` | 关联原请求的结构化平台反馈；默认委托给原回调 |
+| `onError(message)` | 原平台反馈回调，或协议/传输错误 |
 | `onClosed(code, reason)` | 连接关闭 |
 
-所有方法有默认空实现 — 只需覆盖你需要的。
+只需覆盖你需要的回调。除结构化 `onError` 默认委托给原回调外，其余回调均有默认空实现。
 
 ### Response 完成判定
 

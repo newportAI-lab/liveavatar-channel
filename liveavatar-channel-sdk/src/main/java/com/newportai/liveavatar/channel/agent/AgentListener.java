@@ -96,6 +96,13 @@ public interface AgentListener {
     /** Called on protocol or transport errors. */
     default void onError(String message) {}
 
+    /** Correlated platform feedback. Partial acceptance is not a total failure; never retry the whole request automatically.
+     * Missing code/requestId remain null. The default preserves legacy listeners with one callback.
+     */
+    default void onError(String code, String message, String requestId) {
+        onError(message);
+    }
+
     /**
      * Called when the platform sends {@code session.closing} — the session is
      * about to end (e.g. timeout). No further messages should be sent.

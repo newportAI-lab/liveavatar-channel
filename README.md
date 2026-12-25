@@ -63,7 +63,7 @@ SessionInfo info = agent.start();
 <dependency>
     <groupId>io.github.newportai-lab</groupId>
     <artifactId>liveavatar-channel-sdk</artifactId>
-    <version>1.3.7</version>
+    <version>1.3.8</version>
 </dependency>
 ```
 
@@ -170,6 +170,12 @@ One binary frame, including its header, must not exceed 65536 bytes. A larger fr
 
 ### AgentListener
 
+Override `onError(String code, String message, String requestId)` to receive structured platform feedback. The default delegates once to `onError(String message)` for existing listeners; overriding the structured callback replaces that delegation. Missing `code` and `requestId` remain null.
+
+`SWITCH_VIDEO_PARTIAL_SUCCESS` means some targets were accepted; `SWITCH_VIDEO_RESULT_UNKNOWN` means acceptance is unknown. Branch on `code`, use `requestId` to correlate the original request, never parse `message`, and do not retry the entire request automatically. Acceptance does not confirm a playback transition; observe `onResourceTransition` for actual resource changes.
+
+The REST switch response uses `code=0` for all accepted, `41005` for partial acceptance, and existing failure codes; `41004` may also mean an unknown result.
+
 | Callback | When |
 |----------|------|
 | `onTextInput(text, requestId)` | User sent text or platform ASR result |
@@ -181,10 +187,11 @@ One binary frame, including its header, must not exceed 65536 bytes. A larger fr
 | `onIdleTrigger(reason, idleMs)` | User inactive — optionally reply with `sendPrompt()` |
 | `onSessionClosing(reason)` | Platform about to close session |
 | `onAudioFrame(frame)` | Raw audio (Developer ASR mode only) |
-| `onError(message)` | Protocol or transport error |
+| `onError(code, message, requestId)` | Structured platform feedback with request correlation; delegates to the legacy callback by default |
+| `onError(message)` | Legacy platform feedback or protocol/transport error |
 | `onClosed(code, reason)` | Connection closed |
 
-All methods have default no-op bodies — only override what you need.
+Override only what you need. Callbacks have default no-op bodies except the structured `onError`, which delegates to the legacy callback.
 
 ### Response completion
 

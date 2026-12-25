@@ -386,7 +386,8 @@ public class AvatarWebSocketClient {
             }
             case EventType.ERROR: {
                 ErrorData d = JsonUtil.convertData(message.getData(), ErrorData.class);
-                listener.onError(d != null ? d.getMessage() : "Unknown platform error");
+                listener.onError(d != null ? d.getCode() : null,
+                        d != null ? d.getMessage() : "Unknown platform error", message.getRequestId());
                 break;
             }
             case EventType.SCENE_READY:
