@@ -627,6 +627,9 @@ public class AvatarAgent {
         @Override public void onResourceTransition(ResourceTransitionData data) { delegate.onResourceTransition(data); }
         @Override public void onIdleTrigger(String reason, long idleMs) { delegate.onIdleTrigger(reason, idleMs); }
         @Override public void onError(String message) { delegate.onError(message); }
+        @Override public void onError(String code, String message, String requestId) {
+            delegate.onError(code, message, requestId);
+        }
         @Override public void onSessionClosing(String reason) { delegate.onSessionClosing(reason); }
         @Override public void onClosed(int code, String reason) { delegate.onClosed(code, reason); }
     }

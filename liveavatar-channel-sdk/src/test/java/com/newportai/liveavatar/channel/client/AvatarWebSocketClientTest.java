@@ -29,6 +29,26 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public class AvatarWebSocketClientTest {
+    @Test
+    public void platformErrorPreservesCorrelationAndCallsLegacyOnce() throws Exception {
+        AtomicInteger oldCalls = new AtomicInteger();
+        AgentListener oldListener = new AgentListener() {
+            @Override public void onError(String message) { oldCalls.incrementAndGet(); }
+        };
+        Message error = JsonUtil.fromJson("{\"event\":\"error\",\"requestId\":\"req-123\",\"data\":{\"code\":\"SWITCH_VIDEO_PARTIAL_SUCCESS\",\"message\":\"partial\"}}");
+        invokeHandleMessage(new AvatarWebSocketClient("ws://localhost", oldListener), error);
+        assertEquals(1, oldCalls.get());
+        AtomicReference<String> fields = new AtomicReference<>();
+        AgentListener structured = new AgentListener() {
+            @Override public void onError(String message) { throw new AssertionError("duplicate legacy callback"); }
+            @Override public void onError(String code, String message, String requestId) {
+                fields.set(code + ":" + message + ":" + requestId);
+            }
+        };
+        invokeHandleMessage(new AvatarWebSocketClient("ws://localhost", structured), error);
+        assertEquals("SWITCH_VIDEO_PARTIAL_SUCCESS:partial:req-123", fields.get());
+    }
+
 
     @Test
     public void testResponseStateDispatchesCompleteLifecycleEvent() throws Exception {

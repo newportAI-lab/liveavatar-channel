@@ -143,6 +143,28 @@ public class DemoAgentService implements AgentListener {
         logger.info("Idle trigger: reason={}, idleMs={}", reason, idleMs);
     }
 
+    /* Correlated feedback examples (optional; nothing in this comment runs):
+     * @Override public void onError(String code, String message, String requestId) {
+     *     // Missing code/requestId remain null; branch on code, never message.
+     *     if ("SWITCH_VIDEO_PARTIAL_SUCCESS".equals(code)) {
+     *         logger.warn("Some targets accepted: requestId={}", requestId);
+     *     } else if ("SWITCH_VIDEO_RESULT_UNKNOWN".equals(code)) {
+     *         logger.warn("Acceptance unknown: requestId={}", requestId);
+     *     } else {
+     *         onError(message); // Optional application fallback to the legacy handler.
+     *     }
+     *     // Correlate requestId; do not automatically retry the whole request.
+     * }
+     * // Without this override, the default delegates once to onError(message).
+     *
+     * // import com.newportai.liveavatar.channel.model.ResourceTransitionData;
+     * @Override public void onResourceTransition(ResourceTransitionData data) {
+     *     logger.info("Resource transition: {} -> {}",
+     *             data.getPreviousResourceId(), data.getNextResourceId());
+     *     // Acceptance feedback is separate from this actual playback transition.
+     *     // The return value cannot acknowledge, cancel, or delay the switch.
+     * }
+     */
     @Override
     public void onError(String message) {
         logger.error("Agent error: {}", message);
