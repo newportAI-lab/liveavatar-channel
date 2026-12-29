@@ -63,7 +63,7 @@ SessionInfo info = agent.start();
 <dependency>
     <groupId>io.github.newportai-lab</groupId>
     <artifactId>liveavatar-channel-sdk</artifactId>
-    <version>1.3.8</version>
+    <version>1.3.9</version>
 </dependency>
 ```
 
@@ -209,16 +209,16 @@ keeps its original one-shot wire format.
 #### Video Resource Transition Callback
 
 `scene.resourceTransition` is delivered only to the agent WebSocket when the
-renderer has finished the current video and is about to switch to the next
-configured video resource. It is a one-way notification: the callback return
-value is ignored and cannot acknowledge, cancel, or delay the renderer switch.
+renderer is about to switch video resources. This covers natural completion, HARD
+interruption, the actual GRACEFUL switch, and same-resource loops; first playback
+does not add an event. This is a one-way notification.
 
 ```java
 @Override
 public void onResourceTransition(ResourceTransitionData data) {
-    log.info("Avatar video switched: {} -> {}",
-            data.getPreviousResourceId(),
-            data.getNextResourceId());
+    log.info("Avatar video switched: {} -> {}, nextDurationMs={}",
+            data.getPreviousResourceId(), data.getNextResourceId(),
+            data.getNextDurationMs() == null ? "unknown" : data.getNextDurationMs());
 }
 ```
 
@@ -228,13 +228,14 @@ Field meanings:
 |---|---|---|
 | `previousResourceId` | Yes | Stable business ID of the video resource being switched away from. It is not a URL, file path, or display name. |
 | `nextResourceId` | Yes | Stable business ID of the video resource the renderer is about to switch to. It is not a URL, file path, or display name. |
+| `nextDurationMs` | No | Positive signed 64-bit integer milliseconds (`1`–`9223372036854775807`) for the next complete resource's total duration, not remaining playback time. Read with `getNextDurationMs()` (`Long`); unknown is `null`. |
 | `message` | No | Human-readable context from the platform. Treat it as optional diagnostic text and do not branch business logic on it. |
 
+Unknown duration is omitted from the wire payload. Missing, `null`, or invalid duration values (non-positive integers, values above `Long.MAX_VALUE`, strings, booleans, decimals, objects, or arrays) are read as `null`; the event is still delivered when both resource IDs are valid. `setNextDurationMs(Long)` accepts a positive duration in milliseconds; `null` or a non-positive value sets it to unknown.
+
 `sessionId`, `requestId`, and `timestamp` are message envelope fields, not
-fields inside `ResourceTransitionData`. The event intentionally does not expose
-`streamId` because the active WebSocket session already scopes the stream. If
-the platform sends a malformed payload with either resource ID missing or blank,
-the SDK drops it and does not invoke `onResourceTransition`.
+fields inside `ResourceTransitionData`. Both resource IDs must be non-blank;
+otherwise the SDK drops the event without invoking `onResourceTransition`.
 
 ### AvatarAgentConfig
 

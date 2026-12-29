@@ -159,11 +159,17 @@ public class DemoAgentService implements AgentListener {
      *
      * // import com.newportai.liveavatar.channel.model.ResourceTransitionData;
      * @Override public void onResourceTransition(ResourceTransitionData data) {
-     *     logger.info("Resource transition: {} -> {}",
-     *             data.getPreviousResourceId(), data.getNextResourceId());
-     *     // Acceptance feedback is separate from this actual playback transition.
-     *     // The return value cannot acknowledge, cancel, or delay the switch.
+     *     // Full duration of the next complete resource in ms, not remaining playback time.
+     *     // Positive signed 64-bit integer (1 to Long.MAX_VALUE); omitted when unknown.
+     *     Long nextDurationMs = data.getNextDurationMs(); // null means unknown.
+     *     logger.info("Resource transition: {} -> {}, nextDurationMs={}",
+     *             data.getPreviousResourceId(), data.getNextResourceId(),
+     *             nextDurationMs == null ? "unknown" : nextDurationMs);
      * }
+     * // To construct resource transition data in application code:
+     * // ResourceTransitionData data = new ResourceTransitionData("video-a", "video-b", null);
+     * // data.setNextDurationMs(null); // Unknown; omitted when serialized.
+     * // data.setNextDurationMs(12500L); // Positive duration in ms; null or <= 0 sets unknown.
      */
     @Override
     public void onError(String message) {

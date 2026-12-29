@@ -4,6 +4,12 @@
 
 本文件记录本 SDK 的主要变化。日期为发布日期。
 
+## [1.3.9] - 2026-12-29
+
+### Added
+
+- `ResourceTransitionData` 新增可选字段 `nextDurationMs`，通过 `getNextDurationMs()` 以可空 `Long` 读取下一完整素材的总时长，单位毫秒，未知为 `null`。
+
 ## [1.3.8] - 2026-12-25
 
 ### Added
