@@ -4,6 +4,12 @@
 
 Notable changes to this SDK are documented here. The date is the release day.
 
+## [1.3.9] - 2026-12-29
+
+### Added
+
+- `ResourceTransitionData` adds optional `nextDurationMs`, read through `getNextDurationMs()` as a nullable `Long`: the next complete resource's total duration in milliseconds, or `null` when unknown.
+
 ## [1.3.8] - 2026-12-25
 
 ### Added

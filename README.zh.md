@@ -63,7 +63,7 @@ SessionInfo info = agent.start();
 <dependency>
     <groupId>io.github.newportai-lab</groupId>
     <artifactId>liveavatar-channel-sdk</artifactId>
-    <version>1.3.8</version>
+    <version>1.3.9</version>
 </dependency>
 ```
 
@@ -208,15 +208,15 @@ one-shot 消息格式。
 #### 视频资源切换回调
 
 `scene.resourceTransition` 只会通过 agent WebSocket 下发。它表示 renderer
-已经播放完当前视频，并即将切换到下一个已配置的视频资源。该事件是单向通知：
-回调返回值不会被平台读取，也不能确认、取消或延迟本次视频切换。
+即将切换视频资源，包括自然结束、HARD 中途强切、GRACEFUL 实际切换及同资源循环；
+首播不新增事件。该事件是单向通知。
 
 ```java
 @Override
 public void onResourceTransition(ResourceTransitionData data) {
-    log.info("Avatar video switched: {} -> {}",
-            data.getPreviousResourceId(),
-            data.getNextResourceId());
+    log.info("Avatar video switched: {} -> {}, nextDurationMs={}",
+            data.getPreviousResourceId(), data.getNextResourceId(),
+            data.getNextDurationMs() == null ? "unknown" : data.getNextDurationMs());
 }
 ```
 
@@ -226,12 +226,14 @@ public void onResourceTransition(ResourceTransitionData data) {
 |---|---|---|
 | `previousResourceId` | 是 | 即将切走的上一个视频资源的稳定业务 ID。它不是 URL、文件路径或展示名称。 |
 | `nextResourceId` | 是 | 即将切到的下一个视频资源的稳定业务 ID。它不是 URL、文件路径或展示名称。 |
+| `nextDurationMs` | 否 | 下一完整素材的总时长，不是剩余播放时长。单位为毫秒，取值为正的有符号 64 位整数（`1`–`9223372036854775807`）；通过 `getNextDurationMs()`（`Long`）读取，未知为 `null`。 |
 | `message` | 否 | 平台补充的可读说明文本。它可能为空，只适合日志和排查，不要用它做业务分支判断。 |
 
+时长未知时，协议 payload 不带该字段。时长缺失、为 `null` 或非法（非正整数、超过 `Long.MAX_VALUE`、字符串、布尔值、小数、对象或数组）时，读取为 `null`；两个资源 ID 合法时仍触发回调。`setNextDurationMs(Long)` 接受正整数毫秒值；传入 `null` 或非正数将时长设为未知。
+
 `sessionId`、`requestId`、`timestamp` 是消息信封字段，不属于
-`ResourceTransitionData`。事件里刻意不提供 `streamId`，因为当前 WebSocket
-会话已经限定了 stream 范围。如果平台下发的 payload 缺少任一资源 ID，或任一资源
-ID 为空白字符串，SDK 会丢弃该事件，不会触发 `onResourceTransition`。
+`ResourceTransitionData`。两个资源 ID 均须为非空白字符串；否则 SDK 丢弃事件，
+不触发 `onResourceTransition`。
 
 ### AvatarAgentConfig
 
